@@ -1,105 +1,34 @@
-# Nagios Core 4.5.14 – Master Installation & Host Monitoring Guide (v4)
+# Nagios Core 4.5.14 – Master Setup Guide
 
-**Server = `client1`, monitored Linux host = `client2`.** One ordered, copy‑paste guide: Nagios Core + plugins, NCPA (Linux & Windows hosts), NRPE custom bash check, and email alerts.
-
-> **Target OS:** CentOS Stream 8 (also works on Rocky / Alma 8). Run as **root**. `dnf` = `yum`.
-> **Run each section once, in order.** Do not skip sections. Every section ends with a check – if the check fails, fix it before moving on.
-
----
-
-## Before you start – network and root (BOTH machines)
-
-Both VMs on **VMnet1**, firewall VM (`192.168.125.10`) powered on as their gateway.
-
-```bash
-sudo -i                              # every command in this guide runs as root
-
-# client1: MYIP=192.168.125.40      client2: MYIP=192.168.125.30
-MYIP=192.168.125.40
-NIC=ens160                           # check with: ip -br a
-CON=$(nmcli -g GENERAL.CONNECTION device show "$NIC")
-nmcli con mod "$CON" ipv4.method manual ipv4.addresses $MYIP/24 \
-  ipv4.gateway 192.168.125.10 ipv4.dns 8.8.8.8 connection.autoconnect yes
-nmcli con up "$CON"
-
-ping -c 2 192.168.125.10 && ping -c 2 8.8.8.8 && ping -c 2 github.com
-dnf clean all && dnf makecache
-```
-
-**Check:** all three pings reply and `dnf makecache` ends without errors. Do not continue until it does.
+* **Nagios Server:** CentOS (`<NAGIOS_SERVER_IP>`)
+* **Nagios Client:** CentOS (`<CLIENT_IP>`)
+* **User:** `root` (`sudo -i`)
 
 ---
 
-## 0. Variables & helper (Nagios server `client1`)
-
-| Role | Hostname | IP |
-|------|----------|----|
-| Nagios server | `client1` | `192.168.125.40` |
-| Linux client | `client2` | `192.168.125.30` |
-
-> Confirm both IPs with `hostname -I` on each machine, and change them below if they differ.
+## 1. Install Nagios Core 4.5.14 & Web UI
+**`[Run on: Nagios Server]`**
 
 ```bash
-export NAGIOS_VER="4.5.14"
-export NAGIOS_SERVER_IP="$(hostname -I | awk '{print $1}')"
-export CLIENT2_IP="192.168.125.30"
-export NCPA_TOKEN="ditissdemo25"     # must equal community_string on client2's NCPA agent
+sed -i 's/SELINUX=.*/SELINUX=disabled/g' /etc/selinux/config
+setenforce 0
 
-# Helper: send a command to Nagios (Nagios must be running; times out instead of hanging)
-nagcmd() { printf '[%s] %s\n' "$(date +%s)" "$1" | timeout 5 tee -a /usr/local/nagios/var/rw/nagios.cmd >/dev/null || echo "FAILED: is nagios running?"; }
-
-echo "$NAGIOS_SERVER_IP  $CLIENT2_IP  $NCPA_TOKEN"     # all three must print
-```
-
-> Variables only live in the current shell. If you open a new terminal, re‑run this block.
-
-| Item | Path |
-|------|------|
-| Base | `/usr/local/nagios` |
-| Main config | `/usr/local/nagios/etc/nagios.cfg` |
-| Commands | `/usr/local/nagios/etc/objects/commands.cfg` |
-| Contacts | `/usr/local/nagios/etc/objects/contacts.cfg` |
-| Hosts / services | `/usr/local/nagios/etc/servers/` |
-| Plugins | `/usr/local/nagios/libexec/` |
-| Command pipe | `/usr/local/nagios/var/rw/nagios.cmd` |
-
----
-
-# PART A – NAGIOS SERVER (client1)
-
-## 1. Prerequisites
-
-```bash
-# SELinux off (immediately + after reboot)
-sed -i 's/^SELINUX=.*/SELINUX=disabled/' /etc/selinux/config
-setenforce 0 || true
-
-# Repos (EPEL + CodeReady/CRB/PowerTools for gd-devel)
 OS_MAJOR=$(. /etc/os-release; echo "${VERSION_ID%%.*}")
-dnf install -y epel-release 'dnf-command(config-manager)'
+dnf install -y 'dnf-command(config-manager)' epel-release
 if [ "$OS_MAJOR" = "8" ]; then
   dnf config-manager --set-enabled powertools
 else
   dnf config-manager --set-enabled crb
 fi
 
-# Packages
 dnf install -y gcc glibc glibc-common make gettext automake autoconf wget unzip \
   openssl-devel net-snmp net-snmp-utils perl perl-Net-SNMP \
-  httpd httpd-tools php php-cli gd gd-devel tar python3 firewalld
-```
+  httpd httpd-tools php php-cli gd gd-devel tar firewalld
 
-> Genuine **RHEL** (not Rocky/Alma): install `epel-release` from the Fedora EPEL URL and enable CodeReady with `subscription-manager repos --enable codeready-builder-for-rhel-${OS_MAJOR}-$(arch)-rpms`.
-
-**Check:** `rpm -q gd-devel httpd php` prints three package names.
-
-## 2. Build & install Nagios Core
-
-```bash
 cd /tmp
-wget -O nagioscore.tar.gz "https://github.com/NagiosEnterprises/nagioscore/releases/download/nagios-${NAGIOS_VER}/nagios-${NAGIOS_VER}.tar.gz"
+wget -O nagioscore.tar.gz https://assets.nagios.com/downloads/nagioscore/releases/nagios-4.5.14.tar.gz
 tar xzf nagioscore.tar.gz
-cd /tmp/nagios-${NAGIOS_VER}
+cd /tmp/nagios-4.5.14/
 
 ./configure --with-httpd-conf=/etc/httpd/conf.d
 make all
@@ -110,55 +39,167 @@ make install-daemoninit
 make install-commandmode
 make install-config
 make install-webconf
-```
 
-> `make install-groups-users` creates user/group `nagios` – run it **only once**.
-
-**Check:** `ls /usr/local/nagios/bin/nagios /etc/httpd/conf.d/nagios.conf`
-
-## 3. Enable the `servers` directory
-
-```bash
 mkdir -p /usr/local/nagios/etc/servers
 sed -i 's|^#cfg_dir=/usr/local/nagios/etc/servers|cfg_dir=/usr/local/nagios/etc/servers|' /usr/local/nagios/etc/nagios.cfg
-grep -n '^cfg_dir=/usr/local/nagios/etc/servers' /usr/local/nagios/etc/nagios.cfg
-```
 
-**Check:** exactly one line is printed.
-
-## 4. Web login, firewall, Apache
-
-```bash
-# Prompts for a password. "-c" CREATES the file – use it only this first time.
 htpasswd -c /usr/local/nagios/etc/htpasswd.users nagiosadmin
 
 systemctl enable --now firewalld
-firewall-cmd --permanent --add-service=http
-firewall-cmd --reload
-
+firewall-cmd --zone=public --add-port=80/tcp
+firewall-cmd --zone=public --add-port=80/tcp --permanent
 systemctl enable --now httpd
 ```
 
-**Check:** `systemctl is-active httpd firewalld` → `active active`
+* **Verification:** `rpm -q gd-devel httpd php` prints all three packages, and `systemctl is-active httpd` outputs `active`.
 
-## 5. Nagios Plugins 2.4.12
+---
+
+## 2. Install Nagios Plugins & `check_nrpe`
+**`[Run on: Nagios Server]`**
 
 ```bash
 cd /tmp
-wget -O nagios-plugins.tar.gz https://github.com/nagios-plugins/nagios-plugins/releases/download/release-2.4.12/nagios-plugins-2.4.12.tar.gz
+wget --no-check-certificate -O nagios-plugins.tar.gz https://github.com/nagios-plugins/nagios-plugins/archive/release-2.2.1.tar.gz
 tar zxf nagios-plugins.tar.gz
-cd /tmp/nagios-plugins-2.4.12
+cd /tmp/nagios-plugins-release-2.2.1/
+
+./tools/setup
 ./configure
 make
 make install
+
+dnf install -y nagios-plugins-nrpe
+cp /usr/lib64/nagios/plugins/check_nrpe /usr/local/nagios/libexec/
+chown nagios:nagios /usr/local/nagios/libexec/check_nrpe
+chmod 755 /usr/local/nagios/libexec/check_nrpe
+
+/usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg | tail -n 6
+systemctl enable --now nagios
 ```
 
-**Check:** `ls /usr/local/nagios/libexec/check_ping /usr/local/nagios/libexec/check_http`
+* **Verification:** `ls /usr/local/nagios/libexec/check_ping /usr/local/nagios/libexec/check_nrpe` shows both binaries, and `nagios -v` reports `0` errors.
 
-## 6. `check_ncpa.py` and `check_nrpe` (server side)
+---
+
+## 3. Custom Bash Script via NRPE (Linux Host)
+
+### 3A. Create Disk Check Script & Configure NRPE
+**`[Run on: Nagios Client]`**
 
 ```bash
-# --- check_ncpa.py ---
+dnf install -y epel-release nrpe nagios-plugins-disk firewalld
+mkdir -p /usr/lib64/nagios/plugins
+
+cat > /usr/lib64/nagios/plugins/disk_check.sh << 'EOF'
+#!/bin/bash
+used_space=$(df -h / | awk 'NR==2 {print $5}' | tr -d '%')
+
+if ! [[ "$used_space" =~ ^[0-9]+$ ]]; then
+  echo "UNKNOWN - $used_space% of disk space used."
+  exit 3
+elif [ "$used_space" -le 84 ]; then
+  echo "OK - $used_space% of disk space used."
+  exit 0
+elif [ "$used_space" -eq 85 ]; then
+  echo "WARNING - $used_space% of disk space used."
+  exit 1
+else
+  echo "CRITICAL - $used_space% of disk space used."
+  exit 2
+fi
+EOF
+
+chmod +x /usr/lib64/nagios/plugins/disk_check.sh
+/usr/lib64/nagios/plugins/disk_check.sh
+
+# Replace <NAGIOS_SERVER_IP> with your Nagios Server IP
+sed -i 's/^allowed_hosts=.*/allowed_hosts=127.0.0.1,::1,<NAGIOS_SERVER_IP>/' /etc/nagios/nrpe.cfg
+grep -q '^command\[diskcheck_script\]' /etc/nagios/nrpe.cfg || \
+  echo 'command[diskcheck_script]=/usr/lib64/nagios/plugins/disk_check.sh' >> /etc/nagios/nrpe.cfg
+
+systemctl enable --now firewalld
+firewall-cmd --permanent --add-port=5666/tcp
+firewall-cmd --reload
+systemctl enable --now nrpe
+systemctl restart nrpe
+```
+
+* **Verification:** `/usr/lib64/nagios/plugins/disk_check.sh` prints `OK` / `WARNING` / `CRITICAL` and `systemctl is-active nrpe` outputs `active`.
+
+### 3B. Register NRPE Command & Service
+**`[Run on: Nagios Server]`**
+
+```bash
+grep -q 'command_name[[:space:]]*diskcheck_script$' /usr/local/nagios/etc/objects/commands.cfg || cat >> /usr/local/nagios/etc/objects/commands.cfg << 'EOF'
+
+define command {
+    command_name    diskcheck_script
+    command_line    $USER1$/check_nrpe -H $HOSTADDRESS$ -c diskcheck_script
+}
+EOF
+
+# Replace <CLIENT_IP> with your Nagios Client IP
+cat > /usr/local/nagios/etc/servers/client.cfg << 'EOF'
+define host {
+    use                     linux-server
+    host_name               centos.client
+    alias                   centos.client
+    address                 <CLIENT_IP>
+    max_check_attempts      5
+    check_interval          5
+    retry_interval          1
+    check_period            24x7
+    contacts                nagiosadmin
+    notification_interval   60
+    notification_period     24x7
+    notifications_enabled   1
+    register                1
+}
+
+define service {
+    use                     generic-service
+    host_name               centos.client
+    service_description     Custom Disk Checker Bash Script
+    check_command           diskcheck_script
+    contacts                nagiosadmin
+}
+EOF
+
+chown nagios:nagios /usr/local/nagios/etc/servers/client.cfg
+/usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg | tail -n 6
+systemctl restart nagios
+```
+
+* **Verification:** `/usr/local/nagios/libexec/check_nrpe -H <CLIENT_IP> -c diskcheck_script` returns the disk check status, and `nagios -v` reports `0` errors.
+
+---
+
+## 4. Add Host via NCPA (`check_ncpa.py`)
+
+### 4A. Install NCPA Agent on Host
+**`[Run on: Nagios Client]`** *(for Linux host; on Windows, install NCPA + VC++ Redistributable from `https://www.nagios.org/ncpa`, note the token, and open TCP `5693` in Windows Firewall)*
+
+```bash
+rpm -Uvh https://repo.nagios.com/nagios/8/nagios-repo-8-2.el8.noarch.rpm
+dnf install -y ncpa firewalld
+
+# Replace mytoken with your NCPA community string
+sed -i 's/^community_string *=.*/community_string = mytoken/' /usr/local/ncpa/etc/ncpa.cfg
+
+systemctl enable --now firewalld
+firewall-cmd --permanent --add-port=5693/tcp
+firewall-cmd --reload
+systemctl enable --now ncpa
+systemctl restart ncpa
+```
+
+* **Verification:** `systemctl is-active ncpa` outputs `active`.
+
+### 4B. Install `check_ncpa.py` & Define NCPA Host/Services
+**`[Run on: Nagios Server]`**
+
+```bash
 mkdir -p /nagcore && cd /nagcore
 wget -O check_ncpa.tar.gz https://assets.nagios.com/downloads/ncpa/check_ncpa.tar.gz
 tar xvf check_ncpa.tar.gz
@@ -166,322 +207,78 @@ install -o nagios -g nagios -m 775 "$(find /nagcore -name check_ncpa.py | head -
 sed -i '1s|^#!.*|#!/usr/bin/env python3|' /usr/local/nagios/libexec/check_ncpa.py
 /usr/local/nagios/libexec/check_ncpa.py -V
 
-# --- check_nrpe ---
-dnf install -y nagios-plugins-nrpe
-cp /usr/lib64/nagios/plugins/check_nrpe /usr/local/nagios/libexec/
-chown nagios:nagios /usr/local/nagios/libexec/check_nrpe
-```
-
-**Check:** `-V` prints a version; `ls -l /usr/local/nagios/libexec/check_nrpe` exists.
-
-## 7. Add commands (safe to re‑run)
-
-> `check-host-alive` already exists in the default file – never redefine it.
-
-```bash
-CMDS=/usr/local/nagios/etc/objects/commands.cfg
-cp -a "$CMDS" "$CMDS.bak.$(date +%s)"
-
-grep -q 'command_name[[:space:]]*check_ncpa$' "$CMDS" || cat >> "$CMDS" << 'CMD_EOF'
+grep -q 'command_name[[:space:]]*check_ncpa$' /usr/local/nagios/etc/objects/commands.cfg || cat >> /usr/local/nagios/etc/objects/commands.cfg << 'EOF'
 
 define command {
     command_name    check_ncpa
     command_line    $USER1$/check_ncpa.py -H $HOSTADDRESS$ $ARG1$
 }
-CMD_EOF
+EOF
 
-grep -q 'command_name[[:space:]]*diskcheck_script$' "$CMDS" || cat >> "$CMDS" << 'CMD_EOF'
-
-define command {
-    command_name    diskcheck_script
-    command_line    $USER1$/check_nrpe -H $HOSTADDRESS$ -c diskcheck_script
-}
-CMD_EOF
-```
-
-**Check:** `grep -c 'command_name[[:space:]]*\(check_ncpa\|diskcheck_script\)$' $CMDS` → `2`
-
-## 8. Validate and start Nagios
-
-```bash
-/usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg | tail -n 6
-systemctl enable --now nagios
-systemctl is-active nagios httpd
-```
-
-**Expected:** `Total Warnings: 0`, `Total Errors: 0`, then `active active`.
-Open `http://192.168.125.40/nagios/` (from a machine on VMnet1) → user `nagiosadmin`. `localhost` turns **UP** within ~1 minute.
-
----
-
-# PART B – ADD HOSTS
-
-> Host names must match exactly between host and service; services need `use generic-service` + `service_description` + `contact_groups`; **never** put `address` inside `define service`.
-
-## 9. Linux host `client2` (192.168.125.30) via NCPA
-
-### 9.1 On client2 – install the NCPA agent
-
-```bash
-sudo -i
-setenforce 0 || true
-sed -i 's/^SELINUX=.*/SELINUX=disabled/' /etc/selinux/config
-
-# Nagios repository (EL8). On EL9, download the NCPA RPM from https://www.nagios.org/ncpa instead
-rpm -Uvh https://repo.nagios.com/nagios/8/nagios-repo-8-2.el8.noarch.rpm
-dnf install -y ncpa firewalld
-
-sed -i 's/^community_string *=.*/community_string = ditissdemo25/' /usr/local/ncpa/etc/ncpa.cfg
-grep '^community_string' /usr/local/ncpa/etc/ncpa.cfg
-
-systemctl enable --now firewalld
-firewall-cmd --permanent --add-port=5693/tcp
-firewall-cmd --reload
-systemctl enable ncpa
-systemctl restart ncpa
-systemctl is-active ncpa
-```
-
-**Check:** the last command prints `active`.
-
-### 9.2 On the server (client1) – test first (do not continue until this returns a version)
-
-```bash
-/usr/local/nagios/libexec/check_ncpa.py -H "$CLIENT2_IP" -t "$NCPA_TOKEN" -P 5693 -M system/agent_version
-```
-
-### 9.3 On the server – define host and services
-
-```bash
-: "${CLIENT2_IP:?set CLIENT2_IP (section 0)}" "${NCPA_TOKEN:?set NCPA_TOKEN (section 0)}"
-
-cat > /usr/local/nagios/etc/servers/client2.cfg << HOST_EOF
+# Replace <CLIENT_IP> and mytoken with your actual values
+cat > /usr/local/nagios/etc/servers/ncpa-host.cfg << 'EOF'
 define host {
     use                     linux-server
-    host_name               client2
-    alias                   client2
-    address                 ${CLIENT2_IP}
-    icon_image              linux40.png
-    statusmap_image         linux40.gd2
+    host_name               ncpa-client
+    alias                   ncpa-client
+    address                 <CLIENT_IP>
+    check_command           check_ncpa!-t 'mytoken' -P 5693 -M system/agent_version
     max_check_attempts      5
     check_interval          5
     retry_interval          1
     check_period            24x7
-    contact_groups          admins
+    contacts                nagiosadmin
     notification_interval   60
     notification_period     24x7
     notifications_enabled   1
+    icon_image              ncpa.png
+    statusmap_image         ncpa.png
     register                1
 }
 
 define service {
     use                     generic-service
-    host_name               client2
+    host_name               ncpa-client
     service_description     CPU Usage
-    check_command           check_ncpa!-t '${NCPA_TOKEN}' -P 5693 -M cpu/percent -w 20 -c 40 -q 'aggregate=avg'
-    contact_groups          admins
+    check_command           check_ncpa!-t 'mytoken' -P 5693 -M cpu/percent -w 20 -c 40 -q 'aggregate=avg'
+    contacts                nagiosadmin
 }
 
 define service {
     use                     generic-service
-    host_name               client2
+    host_name               ncpa-client
     service_description     Memory Usage
-    check_command           check_ncpa!-t '${NCPA_TOKEN}' -P 5693 -M memory/virtual -w 50 -c 80 -u G
-    contact_groups          admins
+    check_command           check_ncpa!-t 'mytoken' -P 5693 -M memory/virtual -w 50 -c 80 -u G
+    contacts                nagiosadmin
 }
 
 define service {
     use                     generic-service
-    host_name               client2
+    host_name               ncpa-client
     service_description     Process Count
-    check_command           check_ncpa!-t '${NCPA_TOKEN}' -P 5693 -M processes -w 150 -c 200
-    contact_groups          admins
+    check_command           check_ncpa!-t 'mytoken' -P 5693 -M processes -w 150 -c 200
+    contacts                nagiosadmin
 }
-HOST_EOF
+EOF
 
-chown nagios:nagios /usr/local/nagios/etc/servers/client2.cfg
-chmod 664 /usr/local/nagios/etc/servers/client2.cfg
+chown nagios:nagios /usr/local/nagios/etc/servers/ncpa-host.cfg
 /usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg | tail -n 6
-```
-
-Only if it shows `Total Errors: 0`:
-
-```bash
 systemctl restart nagios
 ```
 
-## 10. Windows host via NCPA
-
-### 10.1 On the Windows server
-1. Download the NCPA Windows agent from <https://www.nagios.org/ncpa>.
-2. Install the Visual C++ redistributable first (`vcredist` – x86 or x64) if required.
-3. Run the NCPA installer and **note the token**.
-4. Allow inbound TCP **5693** in Windows Firewall.
-
-### 10.2 On the Nagios server (client1)
-
-```bash
-export WIN_IP="192.168.1.10"      # <-- your Windows server IP
-export WIN_TOKEN="mytoken"        # <-- token from the NCPA installer
-
-# test first
-/usr/local/nagios/libexec/check_ncpa.py -H "$WIN_IP" -t "$WIN_TOKEN" -P 5693 -M system/agent_version
-```
-
-```bash
-: "${WIN_IP:?}" "${WIN_TOKEN:?}"
-
-cat > /usr/local/nagios/etc/servers/win-server1.cfg << WIN_EOF
-define host {
-    use                     windows-server
-    host_name               win-server1
-    alias                   win-server1
-    address                 ${WIN_IP}
-    check_command           check_ncpa!-t '${WIN_TOKEN}' -P 5693 -M system/agent_version
-    icon_image              win40.png
-    statusmap_image         win40.gd2
-    max_check_attempts      5
-    check_interval          5
-    retry_interval          1
-    check_period            24x7
-    contact_groups          admins
-    notification_interval   60
-    notification_period     24x7
-    notifications_enabled   1
-    register                1
-}
-
-define service {
-    use                     generic-service
-    host_name               win-server1
-    service_description     CPU Usage
-    check_command           check_ncpa!-t '${WIN_TOKEN}' -P 5693 -M cpu/percent -w 20 -c 40 -q 'aggregate=avg'
-    contact_groups          admins
-}
-
-define service {
-    use                     generic-service
-    host_name               win-server1
-    service_description     Memory Usage
-    check_command           check_ncpa!-t '${WIN_TOKEN}' -P 5693 -M memory/virtual -w 50 -c 80 -u G
-    contact_groups          admins
-}
-
-define service {
-    use                     generic-service
-    host_name               win-server1
-    service_description     Process Count
-    check_command           check_ncpa!-t '${WIN_TOKEN}' -P 5693 -M processes -w 150 -c 200
-    contact_groups          admins
-}
-WIN_EOF
-
-chown nagios:nagios /usr/local/nagios/etc/servers/win-server1.cfg
-/usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg | tail -n 6
-```
-
-Only if `Total Errors: 0`: `systemctl restart nagios`
-
-> The host check uses NCPA, not ping, because Windows blocks ICMP by default. To use your own `ncpa.png`, copy it into `/usr/local/nagios/share/images/logos/` and change `icon_image`/`statusmap_image`.
-
-## 11. Custom bash script via NRPE (disk usage on client2)
-
-### 11.1 On client2
-
-```bash
-# >>> IP of the Nagios server client1 (check with `hostname -I` on client1) <<<
-export NAGIOS_SERVER_IP="192.168.125.40"
-echo "$NAGIOS_SERVER_IP"
-
-dnf install -y epel-release
-dnf install -y nrpe nagios-plugins-disk firewalld
-mkdir -p /usr/lib64/nagios/plugins
-
-cat > /usr/lib64/nagios/plugins/disk_check.sh << 'DISK_EOF'
-#!/bin/bash
-WARN=80
-CRIT=90
-used_space=$(df -P / | awk 'NR==2 {gsub("%","",$5); print $5}')
-
-if ! [[ "$used_space" =~ ^[0-9]+$ ]]; then
-  echo "UNKNOWN - could not read disk usage"
-  exit 3
-elif [ "$used_space" -ge "$CRIT" ]; then
-  echo "CRITICAL - ${used_space}% of disk space used."
-  exit 2
-elif [ "$used_space" -ge "$WARN" ]; then
-  echo "WARNING - ${used_space}% of disk space used."
-  exit 1
-else
-  echo "OK - ${used_space}% of disk space used."
-  exit 0
-fi
-DISK_EOF
-chmod +x /usr/lib64/nagios/plugins/disk_check.sh
-/usr/lib64/nagios/plugins/disk_check.sh        # must print OK/WARNING/CRITICAL
-```
-
-```bash
-cp -a /etc/nagios/nrpe.cfg /etc/nagios/nrpe.cfg.bak
-sed -i "s|^allowed_hosts=.*|allowed_hosts=127.0.0.1,::1,${NAGIOS_SERVER_IP}|" /etc/nagios/nrpe.cfg
-grep -q '^command\[diskcheck_script\]' /etc/nagios/nrpe.cfg || \
-  echo 'command[diskcheck_script]=/usr/lib64/nagios/plugins/disk_check.sh' >> /etc/nagios/nrpe.cfg
-grep -nE '^allowed_hosts|^command\[diskcheck_script\]' /etc/nagios/nrpe.cfg
-
-systemctl enable --now firewalld
-firewall-cmd --permanent --add-port=5666/tcp
-firewall-cmd --reload
-systemctl enable --now nrpe
-systemctl restart nrpe
-systemctl is-active nrpe
-```
-
-### 11.2 On the Nagios server (client1)
-(`diskcheck_script` command was already added in section 7.)
-
-```bash
-# test first – must print OK/WARNING/CRITICAL
-/usr/local/nagios/libexec/check_nrpe -H "$CLIENT2_IP" -c diskcheck_script
-
-cat > /usr/local/nagios/etc/servers/client2-nrpe.cfg << 'SVC_EOF'
-define service {
-    use                     generic-service
-    host_name               client2
-    service_description     Custom Disk Checker Bash Script
-    check_command           diskcheck_script
-    contact_groups          admins
-}
-SVC_EOF
-chown nagios:nagios /usr/local/nagios/etc/servers/client2-nrpe.cfg
-
-/usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg | tail -n 6
-```
-
-Only if `Total Errors: 0`: `systemctl restart nagios`
+* **Verification:** `/usr/local/nagios/libexec/check_ncpa.py -H <CLIENT_IP> -t 'mytoken' -P 5693 -M system/agent_version` returns the NCPA agent version, and `nagios -v` reports `0` errors.
 
 ---
 
-# PART C – EMAIL ALERTS (server client1) – OPTIONAL, safe to skip
+## 5. Email Notifications (Optional)
+**`[Run on: Nagios Server]`**
 
 Reference: <https://bobcares.com/blog/nagios-email-notification-configuration/>
-
-## 12. Mail system
 
 ```bash
 dnf install -y postfix mailx cyrus-sasl-plain
 systemctl enable --now postfix
-command -v mail          # must print a path (Nagios uses /bin/mail)
-```
 
-> On CentOS Stream / RHEL 9 the mail package is `s-nail` (it provides `mail`).
-
-### Option 1 – Local/direct delivery (lab only)
-Many networks block outbound port 25, so external delivery may fail. Use Option 2 for real inboxes.
-
-### Option 2 – Gmail relay (recommended)
-Needs a Gmail **App Password** (2‑step verification enabled).
-
-```bash
 postconf -e 'relayhost = [smtp.gmail.com]:587'
 postconf -e 'smtp_use_tls = yes'
 postconf -e 'smtp_tls_security_level = encrypt'
@@ -490,95 +287,20 @@ postconf -e 'smtp_sasl_auth_enable = yes'
 postconf -e 'smtp_sasl_security_options = noanonymous'
 postconf -e 'smtp_sasl_password_maps = hash:/etc/postfix/sasl_passwd'
 
+# Replace with your Gmail address, Gmail App Password, and recipient email
 echo "[smtp.gmail.com]:587 your_gmail@gmail.com:YOUR_APP_PASSWORD" > /etc/postfix/sasl_passwd
 chmod 600 /etc/postfix/sasl_passwd
 postmap /etc/postfix/sasl_passwd
 chmod 600 /etc/postfix/sasl_passwd.db
-postfix check
-systemctl restart postfix
-```
+postfix check && systemctl restart postfix
 
-### Test mail (both options)
-
-```bash
-echo "Nagios mail test" | mail -s "Nagios test" you@example.com
-sleep 5; tail -n 15 /var/log/maillog      # look for status=sent
-```
-
-## 13. Point Nagios at your email
-
-```bash
-export ALERT_EMAIL="you@example.com"      # no spaces, no & or | characters
-
+ALERT_EMAIL="you@example.com"
 sed -i -E "s/^([[:space:]]*email[[:space:]]+)[^[:space:];]+/\1${ALERT_EMAIL}/" /usr/local/nagios/etc/objects/contacts.cfg
 sed -i -E "s/^admin_email=.*/admin_email=${ALERT_EMAIL}/" /usr/local/nagios/etc/nagios.cfg
 
-grep -nE '^[[:space:]]*email' /usr/local/nagios/etc/objects/contacts.cfg
 /usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg | tail -n 6
-```
-
-Only if `Total Errors: 0`: `systemctl restart nagios`
-
-## 14. Send a test Nagios notification
-
-```bash
-nagcmd "SEND_CUSTOM_HOST_NOTIFICATION;client2;1;nagiosadmin;Test alert from Nagios"
-sleep 5; tail -n 10 /var/log/maillog
-```
-
-An email titled “CUSTOM Host Alert: client2 …” should arrive.
-
----
-
-# PART D – FINAL VERIFICATION (on client1)
-
-```bash
-# 1. Services
-systemctl is-active nagios httpd
-
-# 2. Config
-/usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg | tail -n 6
-
-# 3. Force immediate checks, then wait for status.dat refresh
-nagcmd "SCHEDULE_FORCED_HOST_CHECK;localhost;$(date +%s)"
-nagcmd "SCHEDULE_FORCED_HOST_CHECK;client2;$(date +%s)"
-sleep 15
-
-# 4. Host states (current_state=0 means UP)
-awk '/^hoststatus[[:space:]]*\{/{inb=1; b=""} inb{b=b $0 "\n"} inb && /^[[:space:]]*\}/{inb=0; if (b ~ /host_name=(localhost|client2)\n/) printf "%s", b}' \
-  /usr/local/nagios/var/status.dat | grep -E "host_name=|current_state=|plugin_output="
-
-# 5. Agents
-/usr/local/nagios/libexec/check_ncpa.py -H "$CLIENT2_IP" -t "$NCPA_TOKEN" -P 5693 -M system/agent_version
-/usr/local/nagios/libexec/check_nrpe -H "$CLIENT2_IP" -c diskcheck_script
-```
-
-**Expected:** all `active` · `Total Warnings: 0`, `Total Errors: 0` · `localhost` and `client2` show `current_state=0` · every service OK in the web UI (allow up to 5 minutes).
-
----
-
-# Troubleshooting
-
-| Symptom | Cause / Fix |
-|---------|-------------|
-| `Service has no check_command / description` | Add the missing line; never put `address` in `define service`. |
-| `Duplicate definition` | Remove one copy (`grep -rn "name" /usr/local/nagios/etc`). |
-| `nagcmd` prints `FAILED` | `systemctl start nagios`. |
-| Web UI 403 / 500 | `usermod -a -G nagios apache && systemctl restart httpd`; confirm `getenforce` is not Enforcing. |
-| Login loop | `htpasswd /usr/local/nagios/etc/htpasswd.users nagiosadmin` (**no** `-c`). |
-| `check_ncpa.py` timeout | Port 5693 blocked or NCPA not running on client2. |
-| `check_ncpa.py` Unauthorized | Token ≠ `community_string` on client2. |
-| `check_nrpe` SSL handshake error | client1's IP not in `allowed_hosts` on client2; `systemctl restart nrpe`. |
-| `check_nrpe` command not defined | `command[diskcheck_script]` missing in `/etc/nagios/nrpe.cfg`; restart `nrpe`. |
-| No email | `tail /var/log/maillog`; check relay password and `email` in `contacts.cfg`. |
-| Host DOWN but machine is up | ICMP blocked – use `check_command check_ncpa!…system/agent_version` as the host check. |
-| `dnf` “No match for argument” | EPEL/CRB repo not enabled – redo section 1. |
-
----
-
-```bash
-# Daily commands (on client1)
-/usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg   # always validate first
 systemctl restart nagios
-tail -f /usr/local/nagios/var/nagios.log
+echo "Nagios test" | mail -s "Nagios test" "$ALERT_EMAIL"
 ```
+
+* **Verification:** `tail -n 15 /var/log/maillog` shows `status=sent` for the test email.
