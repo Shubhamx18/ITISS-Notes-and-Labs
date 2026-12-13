@@ -1,14 +1,14 @@
-# Nagios Core Setup & Monitoring Guide (Bridged Network)
+# Nagios Core, NRPE & NCPA Runbook (Bridged Network)
 
-- **Nagios Server IP:** `*.74.73` (e.g., `192.168.74.73` — verify full subnet before applying)
-- **Nagios Linux Client IP:** `*.74.174` (e.g., `192.168.74.174` — verify full subnet before applying)
-- **Network Mode:** Bridged
+* **Nagios Server IP:** `*.74.73` (verify your full subnet before applying)
 
----
+* **Linux NRPE Client IP:** `*.74.174` (verify your full subnet before applying)
 
-## 1. Install Nagios Core (Server `*.74.73`)
+* **Network Mode:** Bridged
 
-```bash
+## 1. Nagios Core Installation (`*.74.73`)
+
+```
 sed -i 's/SELINUX=.*/SELINUX=disabled/g' /etc/selinux/config
 setenforce 0
 
@@ -34,20 +34,21 @@ firewall-cmd --zone=public --add-port=80/tcp
 firewall-cmd --zone=public --add-port=80/tcp --permanent
 htpasswd -c /usr/local/nagios/etc/htpasswd.users nagiosadmin
 systemctl start httpd
+
 ```
 
 ### Verify Nagios Core
 
-```bash
+```
 /usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg
 systemctl restart nagios
+systemctl status nagios --no-pager
+
 ```
 
----
+## 2. Nagios Plugins & NRPE (`*.74.73`)
 
-## 2. Install Nagios Plugins & NRPE (Server `*.74.73`)
-
-```bash
+```
 yum install -y make gettext automake autoconf wget openssl-devel net-snmp net-snmp-utils epel-release perl-Net-SNMP
 
 cd /tmp
@@ -61,18 +62,18 @@ make
 make install
 
 yum install -y nagios-plugins-nrpe
+mkdir -p /usr/local/nagios/libexec
 cp /usr/lib64/nagios/plugins/check_nrpe /usr/local/nagios/libexec/
+
 ```
 
----
-
-## 3. Custom Bash Script via NRPE (Linux Client `*.74.174` & Server `*.74.73`)
+## 3. Custom Disk Check via NRPE (`*.74.174` Client -> `*.74.73` Server)
 
 ### On Linux Client (`*.74.174`)
 
-Create `/usr/lib64/nagios/plugins/disk_check.sh` using `cat >`:
+```
+mkdir -p /usr/lib64/nagios/plugins
 
-```bash
 cat << 'EOF' > /usr/lib64/nagios/plugins/disk_check.sh
 #!/bin/bash
 used_space=$(df -h / | grep -v Filesystem | awk '{print $5}' | sed 's/%//g')
@@ -97,23 +98,21 @@ esac
 EOF
 
 chmod +x /usr/lib64/nagios/plugins/disk_check.sh
-```
+id nrpe >/dev/null 2>&1 && chown nrpe:nrpe /usr/lib64/nagios/plugins/disk_check.sh
 
-Append the NRPE command definition to `/etc/nagios/nrpe.cfg` using `cat >>` (make sure the Nagios server IP `*.74.73` is also included in `allowed_hosts` inside `/etc/nagios/nrpe.cfg`):
+mkdir -p /etc/nagios
+grep -qxF "command[diskcheck_script]=/usr/lib64/nagios/plugins/disk_check.sh" /etc/nagios/nrpe.cfg 2>/dev/null || \
+  echo "command[diskcheck_script]=/usr/lib64/nagios/plugins/disk_check.sh" >> /etc/nagios/nrpe.cfg
 
-```bash
-cat << 'EOF' >> /etc/nagios/nrpe.cfg
-command[diskcheck_script]=/usr/lib64/nagios/plugins/disk_check.sh
-EOF
+systemctl enable --now nrpe 2>/dev/null || systemctl restart nrpe
 
-systemctl restart nrpe
 ```
 
 ### On Nagios Server (`*.74.73`)
 
-Append the command definition using `cat >>` (adjust `/etc/nagios/objects/commands.cfg` vs `/usr/local/nagios/etc/objects/commands.cfg` to match your installation path):
+```
+mkdir -p /etc/nagios/objects /etc/nagios/servers
 
-```bash
 cat << 'EOF' >> /etc/nagios/objects/commands.cfg
 
 define command {
@@ -121,12 +120,7 @@ define command {
     command_line    $USER1$/check_nrpe -H $HOSTADDRESS$ -c diskcheck_script
 }
 EOF
-```
 
-Write the client service definition using `cat >`:
-
-```bash
-mkdir -p /etc/nagios/servers
 cat << 'EOF' > /etc/nagios/servers/client.cfg
 define service {
     use                     generic-service
@@ -135,41 +129,37 @@ define service {
     check_command           diskcheck_script
 }
 EOF
-```
 
-Validate configuration and restart Nagios:
-
-```bash
 /usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg
 systemctl restart nagios
+
 ```
 
----
+## 4. Windows Host Monitoring via NCPA (`*.74.73`)
 
-## 4. Monitor Windows Server with NCPA
+### On Windows Host
 
-### Windows Host Installation
+1. Download NCPA from `www.nagios.org/ncpa`.
 
-1. Download the NCPA agent for Windows from `www.nagios.org/ncpa`.
-2. Install `vcredist86.exe` if needed, run the installer, and note down your API token.
+2. Install `vcredist86.exe` if needed, run the NCPA installer, and record your API token.
 
-### Nagios Server Configuration (`*.74.73`)
+### On Nagios Server (`*.74.73`)
 
-Install `check_ncpa.py`:
-
-```bash
-mkdir -p /nagcore && cd /nagcore
+```
+mkdir -p /nagcore /usr/local/nagios/libexec /usr/local/nagios/etc/objects /usr/local/nagios/etc/servers
+cd /nagcore
 wget https://assets.nagios.com/downloads/ncpa/check_ncpa.tar.gz
 tar xvf check_ncpa.tar.gz
 mv check_ncpa.py /usr/local/nagios/libexec/
 chown nagios:nagios /usr/local/nagios/libexec/check_ncpa.py
 chmod 775 /usr/local/nagios/libexec/check_ncpa.py
 /usr/local/nagios/libexec/check_ncpa.py -V
+
 ```
 
-Append the `check_ncpa` command definition using `cat >>`:
+Replace `<WINDOWS_HOST_IP>` and `<YOUR_TOKEN>` before running:
 
-```bash
+```
 cat << 'EOF' >> /usr/local/nagios/etc/objects/commands.cfg
 
 define command {
@@ -177,17 +167,12 @@ define command {
     command_line    $USER1$/check_ncpa.py -H $HOSTADDRESS$ $ARG1$
 }
 EOF
-```
 
-Create the Windows host and service configuration file using `cat >` (replace `<WIN_SRV_IP>` and `<MYTOKEN>` with your actual values):
-
-```bash
-mkdir -p /usr/local/nagios/etc/servers
 cat << 'EOF' > /usr/local/nagios/etc/servers/win2008srv1.client.cfg
 define host {
     host_name               Win2008srv1
-    address                 <WIN_SRV_IP>
-    check_command           check_ncpa!-t '<MYTOKEN>' -P 5693 -M system/agent_version
+    address                 <WINDOWS_HOST_IP>
+    check_command           check_ncpa!-t '<YOUR_TOKEN>' -P 5693 -M system/agent_version
     max_check_attempts      5
     check_interval          5
     retry_interval          1
@@ -204,7 +189,7 @@ define host {
 define service {
     host_name               Win2008srv1
     service_description     CPU Usage
-    check_command           check_ncpa!-t '<MYTOKEN>' -P 5693 -M cpu/percent -w 20 -c 40 -q 'aggregate=avg'
+    check_command           check_ncpa!-t '<YOUR_TOKEN>' -P 5693 -M cpu/percent -w 20 -c 40 -q 'aggregate=avg'
     max_check_attempts      5
     check_interval          5
     retry_interval          1
@@ -218,7 +203,7 @@ define service {
 define service {
     host_name               Win2008srv1
     service_description     Memory Usage
-    check_command           check_ncpa!-t '<MYTOKEN>' -P 5693 -M memory/virtual -w 50 -c 80 -u G
+    check_command           check_ncpa!-t '<YOUR_TOKEN>' -P 5693 -M memory/virtual -w 50 -c 80 -u G
     max_check_attempts      5
     check_interval          5
     retry_interval          1
@@ -232,7 +217,7 @@ define service {
 define service {
     host_name               Win2008srv1
     service_description     Process Count
-    check_command           check_ncpa!-t '<MYTOKEN>' -P 5693 -M processes -w 150 -c 200
+    check_command           check_ncpa!-t '<YOUR_TOKEN>' -P 5693 -M processes -w 150 -c 200
     max_check_attempts      5
     check_interval          5
     retry_interval          1
@@ -243,22 +228,18 @@ define service {
     register                1
 }
 EOF
-```
 
-Validate configuration and restart Nagios:
-
-```bash
 /usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg
 systemctl restart nagios
+
 ```
 
----
+## 5. Email Notifications
 
-## 5. Email Notification Configuration
+Configure mail delivery on `*.74.73` per `https://bobcares.com/blog/nagios-email-notification-configuration/`, then run:
 
-Configure email alerts on the Nagios server (`*.74.73`) using `https://bobcares.com/blog/nagios-email-notification-configuration/`, then run:
-
-```bash
+```
 /usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg
 systemctl restart nagios
+
 ```
