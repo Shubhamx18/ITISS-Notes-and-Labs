@@ -1,4 +1,4 @@
-# Nagios Core Installation & Administration Guide (RHEL / CentOS / Rocky / Alma 8)
+# Nagios Core Installation & Administration Guide ( CentOS )
 
 | Role | Hostname | IP |
 |------|----------|----|
