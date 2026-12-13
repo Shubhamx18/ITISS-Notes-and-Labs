@@ -1,9 +1,32 @@
-# Nagios Core 4.5.14 – Master Installation & Host Monitoring Guide (v3)
+# Nagios Core 4.5.14 – Master Installation & Host Monitoring Guide (v4)
 
 **Server = `client1`, monitored Linux host = `client2`.** One ordered, copy‑paste guide: Nagios Core + plugins, NCPA (Linux & Windows hosts), NRPE custom bash check, and email alerts.
 
-> **Target OS:** RHEL‑family 8 / 9 (Rocky, AlmaLinux, CentOS Stream). Run as **root**. `dnf` = `yum`.
+> **Target OS:** CentOS Stream 8 (also works on Rocky / Alma 8). Run as **root**. `dnf` = `yum`.
 > **Run each section once, in order.** Do not skip sections. Every section ends with a check – if the check fails, fix it before moving on.
+
+---
+
+## Before you start – network and root (BOTH machines)
+
+Both VMs on **VMnet1**, firewall VM (`192.168.125.10`) powered on as their gateway.
+
+```bash
+sudo -i                              # every command in this guide runs as root
+
+# client1: MYIP=192.168.125.40      client2: MYIP=192.168.125.30
+MYIP=192.168.125.40
+NIC=ens160                           # check with: ip -br a
+CON=$(nmcli -g GENERAL.CONNECTION device show "$NIC")
+nmcli con mod "$CON" ipv4.method manual ipv4.addresses $MYIP/24 \
+  ipv4.gateway 192.168.125.10 ipv4.dns 8.8.8.8 connection.autoconnect yes
+nmcli con up "$CON"
+
+ping -c 2 192.168.125.10 && ping -c 2 8.8.8.8 && ping -c 2 github.com
+dnf clean all && dnf makecache
+```
+
+**Check:** all three pings reply and `dnf makecache` ends without errors. Do not continue until it does.
 
 ---
 
@@ -11,15 +34,15 @@
 
 | Role | Hostname | IP |
 |------|----------|----|
-| Nagios server | `client1` | `192.168.74.83` |
-| Linux client | `client2` | `192.168.74.239` |
+| Nagios server | `client1` | `192.168.125.40` |
+| Linux client | `client2` | `192.168.125.30` |
 
 > Confirm both IPs with `hostname -I` on each machine, and change them below if they differ.
 
 ```bash
 export NAGIOS_VER="4.5.14"
 export NAGIOS_SERVER_IP="$(hostname -I | awk '{print $1}')"
-export CLIENT2_IP="192.168.74.239"
+export CLIENT2_IP="192.168.125.30"
 export NCPA_TOKEN="ditissdemo25"     # must equal community_string on client2's NCPA agent
 
 # Helper: send a command to Nagios (Nagios must be running; times out instead of hanging)
@@ -63,7 +86,7 @@ fi
 # Packages
 dnf install -y gcc glibc glibc-common make gettext automake autoconf wget unzip \
   openssl-devel net-snmp net-snmp-utils perl perl-Net-SNMP \
-  httpd httpd-tools php php-cli gd gd-devel
+  httpd httpd-tools php php-cli gd gd-devel tar python3 firewalld
 ```
 
 > Genuine **RHEL** (not Rocky/Alma): install `epel-release` from the Fedora EPEL URL and enable CodeReady with `subscription-manager repos --enable codeready-builder-for-rhel-${OS_MAJOR}-$(arch)-rpms`.
@@ -74,7 +97,7 @@ dnf install -y gcc glibc glibc-common make gettext automake autoconf wget unzip 
 
 ```bash
 cd /tmp
-wget -O nagioscore.tar.gz "https://assets.nagios.com/downloads/nagioscore/releases/nagios-${NAGIOS_VER}.tar.gz"
+wget -O nagioscore.tar.gz "https://github.com/NagiosEnterprises/nagioscore/releases/download/nagios-${NAGIOS_VER}/nagios-${NAGIOS_VER}.tar.gz"
 tar xzf nagioscore.tar.gz
 cd /tmp/nagios-${NAGIOS_VER}
 
@@ -118,22 +141,19 @@ systemctl enable --now httpd
 
 **Check:** `systemctl is-active httpd firewalld` → `active active`
 
-## 5. Nagios Plugins 2.2.1
+## 5. Nagios Plugins 2.4.12
 
 ```bash
 cd /tmp
-wget --no-check-certificate -O nagios-plugins.tar.gz https://github.com/nagios-plugins/nagios-plugins/archive/release-2.2.1.tar.gz
+wget -O nagios-plugins.tar.gz https://github.com/nagios-plugins/nagios-plugins/releases/download/release-2.4.12/nagios-plugins-2.4.12.tar.gz
 tar zxf nagios-plugins.tar.gz
-cd /tmp/nagios-plugins-release-2.2.1
-./tools/setup
+cd /tmp/nagios-plugins-2.4.12
 ./configure
 make
 make install
 ```
 
 **Check:** `ls /usr/local/nagios/libexec/check_ping /usr/local/nagios/libexec/check_http`
-
-> If `./tools/setup` or `make` fails, download the newest `nagios-plugins-2.4.x.tar.gz` from the nagios-plugins GitHub *Releases* page, extract it, and run only `./configure && make && make install`.
 
 ## 6. `check_ncpa.py` and `check_nrpe` (server side)
 
@@ -143,6 +163,7 @@ mkdir -p /nagcore && cd /nagcore
 wget -O check_ncpa.tar.gz https://assets.nagios.com/downloads/ncpa/check_ncpa.tar.gz
 tar xvf check_ncpa.tar.gz
 install -o nagios -g nagios -m 775 "$(find /nagcore -name check_ncpa.py | head -n 1)" /usr/local/nagios/libexec/check_ncpa.py
+sed -i '1s|^#!.*|#!/usr/bin/env python3|' /usr/local/nagios/libexec/check_ncpa.py
 /usr/local/nagios/libexec/check_ncpa.py -V
 
 # --- check_nrpe ---
@@ -150,8 +171,6 @@ dnf install -y nagios-plugins-nrpe
 cp /usr/lib64/nagios/plugins/check_nrpe /usr/local/nagios/libexec/
 chown nagios:nagios /usr/local/nagios/libexec/check_nrpe
 ```
-
-> If `-V` says `python: command not found`: `dnf install -y python3 python-unversioned-command`, then rerun.
 
 **Check:** `-V` prints a version; `ls -l /usr/local/nagios/libexec/check_nrpe` exists.
 
@@ -191,7 +210,7 @@ systemctl is-active nagios httpd
 ```
 
 **Expected:** `Total Warnings: 0`, `Total Errors: 0`, then `active active`.
-Open `http://192.168.74.83/nagios/` → user `nagiosadmin`. `localhost` turns **UP** within ~1 minute.
+Open `http://192.168.125.40/nagios/` (from a machine on VMnet1) → user `nagiosadmin`. `localhost` turns **UP** within ~1 minute.
 
 ---
 
@@ -199,23 +218,31 @@ Open `http://192.168.74.83/nagios/` → user `nagiosadmin`. `localhost` turns **
 
 > Host names must match exactly between host and service; services need `use generic-service` + `service_description` + `contact_groups`; **never** put `address` inside `define service`.
 
-## 9. Linux host `client2` (192.168.74.239) via NCPA
+## 9. Linux host `client2` (192.168.125.30) via NCPA
 
 ### 9.1 On client2 – install the NCPA agent
-1. Download the NCPA RPM for your OS from <https://www.nagios.org/ncpa> and install: `dnf install -y ./ncpa-*.rpm`
-2. Edit `/usr/local/ncpa/etc/ncpa.cfg` → in `[api]` set `community_string = ditissdemo25` (same as `NCPA_TOKEN`).
-3. Firewall + service:
 
 ```bash
+sudo -i
+setenforce 0 || true
+sed -i 's/^SELINUX=.*/SELINUX=disabled/' /etc/selinux/config
+
+# Nagios repository (EL8). On EL9, download the NCPA RPM from https://www.nagios.org/ncpa instead
+rpm -Uvh https://repo.nagios.com/nagios/8/nagios-repo-8-2.el8.noarch.rpm
+dnf install -y ncpa firewalld
+
+sed -i 's/^community_string *=.*/community_string = ditissdemo25/' /usr/local/ncpa/etc/ncpa.cfg
+grep '^community_string' /usr/local/ncpa/etc/ncpa.cfg
+
 systemctl enable --now firewalld
 firewall-cmd --permanent --add-port=5693/tcp
 firewall-cmd --reload
-systemctl enable --now ncpa
+systemctl enable ncpa
 systemctl restart ncpa
 systemctl is-active ncpa
 ```
 
-> NCPA 2.x uses services `ncpa_listener` / `ncpa_passive` instead of `ncpa`.
+**Check:** the last command prints `active`.
 
 ### 9.2 On the server (client1) – test first (do not continue until this returns a version)
 
@@ -363,11 +390,11 @@ Only if `Total Errors: 0`: `systemctl restart nagios`
 
 ```bash
 # >>> IP of the Nagios server client1 (check with `hostname -I` on client1) <<<
-export NAGIOS_SERVER_IP="192.168.74.83"
+export NAGIOS_SERVER_IP="192.168.125.40"
 echo "$NAGIOS_SERVER_IP"
 
 dnf install -y epel-release
-dnf install -y nrpe nagios-plugins-disk
+dnf install -y nrpe nagios-plugins-disk firewalld
 mkdir -p /usr/lib64/nagios/plugins
 
 cat > /usr/lib64/nagios/plugins/disk_check.sh << 'DISK_EOF'
@@ -434,7 +461,7 @@ Only if `Total Errors: 0`: `systemctl restart nagios`
 
 ---
 
-# PART C – EMAIL ALERTS (server client1)
+# PART C – EMAIL ALERTS (server client1) – OPTIONAL, safe to skip
 
 Reference: <https://bobcares.com/blog/nagios-email-notification-configuration/>
 
@@ -507,7 +534,7 @@ An email titled “CUSTOM Host Alert: client2 …” should arrive.
 
 ```bash
 # 1. Services
-systemctl is-active nagios httpd postfix
+systemctl is-active nagios httpd
 
 # 2. Config
 /usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg | tail -n 6
