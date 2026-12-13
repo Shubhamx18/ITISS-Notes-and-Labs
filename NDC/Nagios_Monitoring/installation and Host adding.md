@@ -1,14 +1,12 @@
 # Nagios Core, NRPE & NCPA Runbook (Bridged Network)
 
-* **Nagios Server IP:** `*.74.73` (verify your full subnet before applying)
-
-* **Linux NRPE Client IP:** `*.74.174` (verify your full subnet before applying)
-
+* **Nagios Server IP:** `*.74.73` (replace `<NAGIOS_SERVER_IP>` with your full IP ending in `.74.73`)
+* **Linux NRPE Client IP:** `*.74.174` (replace `<LINUX_CLIENT_IP>` with your full IP ending in `.74.174`)
 * **Network Mode:** Bridged
 
 ## 1. Nagios Core Installation (`*.74.73`)
 
-```
+```bash
 sed -i 's/SELINUX=.*/SELINUX=disabled/g' /etc/selinux/config
 setenforce 0
 
@@ -34,21 +32,19 @@ firewall-cmd --zone=public --add-port=80/tcp
 firewall-cmd --zone=public --add-port=80/tcp --permanent
 htpasswd -c /usr/local/nagios/etc/htpasswd.users nagiosadmin
 systemctl start httpd
-
 ```
 
 ### Verify Nagios Core
 
-```
+```bash
 /usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg
 systemctl restart nagios
 systemctl status nagios --no-pager
-
 ```
 
-## 2. Nagios Plugins & NRPE (`*.74.73`)
+## 2. Nagios Plugins & NRPE Check Plugin (`*.74.73`)
 
-```
+```bash
 yum install -y make gettext automake autoconf wget openssl-devel net-snmp net-snmp-utils epel-release perl-Net-SNMP
 
 cd /tmp
@@ -64,15 +60,17 @@ make install
 yum install -y nagios-plugins-nrpe
 mkdir -p /usr/local/nagios/libexec
 cp /usr/lib64/nagios/plugins/check_nrpe /usr/local/nagios/libexec/
-
 ```
 
-## 3. Custom Disk Check via NRPE (`*.74.174` Client -> `*.74.73` Server)
+## 3. NRPE Daemon & Custom Disk Check (`*.74.174` Client -> `*.74.73` Server)
 
 ### On Linux Client (`*.74.174`)
 
-```
-mkdir -p /usr/lib64/nagios/plugins
+Replace `<NAGIOS_SERVER_IP>` with the full IP address of your Nagios server (`*.74.73`) before running:
+
+```bash
+yum install -y epel-release nrpe nagios-plugins-disk
+mkdir -p /usr/lib64/nagios/plugins /etc/nagios
 
 cat << 'EOF' > /usr/lib64/nagios/plugins/disk_check.sh
 #!/bin/bash
@@ -100,17 +98,29 @@ EOF
 chmod +x /usr/lib64/nagios/plugins/disk_check.sh
 id nrpe >/dev/null 2>&1 && chown nrpe:nrpe /usr/lib64/nagios/plugins/disk_check.sh
 
-mkdir -p /etc/nagios
-grep -qxF "command[diskcheck_script]=/usr/lib64/nagios/plugins/disk_check.sh" /etc/nagios/nrpe.cfg 2>/dev/null || \
+if [ -f /etc/nagios/nrpe.cfg ]; then
+  sed -i "s/^allowed_hosts=.*/allowed_hosts=127.0.0.1,::1,<NAGIOS_SERVER_IP>/" /etc/nagios/nrpe.cfg
+else
+  printf "allowed_hosts=127.0.0.1,::1,<NAGIOS_SERVER_IP>\n" > /etc/nagios/nrpe.cfg
+fi
+
+grep -qxF "command[diskcheck_script]=/usr/lib64/nagios/plugins/disk_check.sh" /etc/nagios/nrpe.cfg || \
   echo "command[diskcheck_script]=/usr/lib64/nagios/plugins/disk_check.sh" >> /etc/nagios/nrpe.cfg
 
-systemctl enable --now nrpe 2>/dev/null || systemctl restart nrpe
+if systemctl is-active --quiet firewalld; then
+  firewall-cmd --zone=public --add-port=5666/tcp --permanent
+  firewall-cmd --reload
+fi
 
+systemctl enable --now nrpe
+systemctl status nrpe --no-pager
 ```
 
 ### On Nagios Server (`*.74.73`)
 
-```
+Replace `<LINUX_CLIENT_IP>` with the full IP address of your Linux client (`*.74.174`) before running:
+
+```bash
 mkdir -p /etc/nagios/objects /etc/nagios/servers
 
 cat << 'EOF' >> /etc/nagios/objects/commands.cfg
@@ -122,6 +132,13 @@ define command {
 EOF
 
 cat << 'EOF' > /etc/nagios/servers/client.cfg
+define host {
+    use                     linux-server
+    host_name               centos7.client1
+    alias                   Linux NRPE Client
+    address                 <LINUX_CLIENT_IP>
+}
+
 define service {
     use                     generic-service
     host_name               centos7.client1
@@ -130,9 +147,9 @@ define service {
 }
 EOF
 
+/usr/local/nagios/libexec/check_nrpe -H <LINUX_CLIENT_IP> -c diskcheck_script
 /usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg
 systemctl restart nagios
-
 ```
 
 ## 4. Windows Host Monitoring via NCPA (`*.74.73`)
@@ -140,12 +157,11 @@ systemctl restart nagios
 ### On Windows Host
 
 1. Download NCPA from `www.nagios.org/ncpa`.
-
 2. Install `vcredist86.exe` if needed, run the NCPA installer, and record your API token.
 
 ### On Nagios Server (`*.74.73`)
 
-```
+```bash
 mkdir -p /nagcore /usr/local/nagios/libexec /usr/local/nagios/etc/objects /usr/local/nagios/etc/servers
 cd /nagcore
 wget https://assets.nagios.com/downloads/ncpa/check_ncpa.tar.gz
@@ -154,12 +170,11 @@ mv check_ncpa.py /usr/local/nagios/libexec/
 chown nagios:nagios /usr/local/nagios/libexec/check_ncpa.py
 chmod 775 /usr/local/nagios/libexec/check_ncpa.py
 /usr/local/nagios/libexec/check_ncpa.py -V
-
 ```
 
 Replace `<WINDOWS_HOST_IP>` and `<YOUR_TOKEN>` before running:
 
-```
+```bash
 cat << 'EOF' >> /usr/local/nagios/etc/objects/commands.cfg
 
 define command {
@@ -231,15 +246,13 @@ EOF
 
 /usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg
 systemctl restart nagios
-
 ```
 
 ## 5. Email Notifications
 
 Configure mail delivery on `*.74.73` per `https://bobcares.com/blog/nagios-email-notification-configuration/`, then run:
 
-```
+```bash
 /usr/local/nagios/bin/nagios -v /usr/local/nagios/etc/nagios.cfg
 systemctl restart nagios
-
 ```
