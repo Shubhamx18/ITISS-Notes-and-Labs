@@ -1,4 +1,4 @@
-# OpenVPN lab on CentOS Stream 9 (3 VMs)
+# OpenVPN lab on CentOS Stream 8 or 9 (3 VMs)
 
 | VM | Hostname | Adapters | IP used here |
 |----|----------|----------|--------------|
@@ -88,7 +88,7 @@ key openvpnserver.key
 dh dh.pem
 server 10.8.0.0 255.255.255.0
 push "route 192.168.170.0 255.255.255.0"
-data-ciphers AES-256-GCM:AES-128-GCM
+ncp-ciphers AES-256-GCM:AES-128-GCM
 auth SHA512
 tls-version-min 1.2
 remote-cert-tls client
@@ -131,7 +131,7 @@ nobind
 persist-key
 persist-tun
 remote-cert-tls server
-data-ciphers AES-256-GCM:AES-128-GCM
+ncp-ciphers AES-256-GCM:AES-128-GCM
 auth SHA512
 tls-version-min 1.2
 verb 3
