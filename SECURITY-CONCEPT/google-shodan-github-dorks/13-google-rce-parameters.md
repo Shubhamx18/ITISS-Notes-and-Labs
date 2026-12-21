@@ -1,0 +1,8 @@
+# 13. RCE Prone Parameters
+
+### 01
+
+```text
+inurl:cmd | inurl:exec= | inurl:query= | inurl:code= | inurl:do= | inurl:run= | inurl:read=  | inurl:ping= inurl:& site:example.com
+```
+
